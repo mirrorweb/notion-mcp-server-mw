@@ -1,0 +1,4 @@
+[submodule "official-notion-mcp"]
+	path = official-notion-mcp
+	url = https://github.com/mirrorweb/notion-mcp-server.git
+	branch = oauth

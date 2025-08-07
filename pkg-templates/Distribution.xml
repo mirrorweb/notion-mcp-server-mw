@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="1">
+    <title>Notion Connector</title>
+    <organization>com.mirrorweb</organization>
+    <domains enable_anywhere="true"/>
+    <options customize="never" require-scripts="true" rootVolumeOnly="false" hostArchitectures="x86_64,arm64"/>
+    
+    <!-- Welcome and readme information -->
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <readme file="readme.html" mime-type="text/html"/>
+    
+    <!-- Installation requirements -->
+    <installation-check script="installationCheck()"/>
+    <volume-check script="volumeCheck()"/>
+    
+    <!-- Background and appearance -->
+    <background file="background.png" mime-type="image/png" alignment="topleft" scaling="tofit"/>
+    
+    <!-- Installer flow -->
+    <choices-outline>
+        <line choice="default">
+            <line choice="notion-mcp-server"/>
+        </line>
+    </choices-outline>
+    
+    <choice id="default"/>
+    <choice id="notion-mcp-server" visible="false">
+        <pkg-ref id="com.mirrorweb.notion-mcp-server"/>
+    </choice>
+    
+    <pkg-ref id="com.mirrorweb.notion-mcp-server" version="0" onConclusion="none">notion-mcp-server-component.pkg</pkg-ref>
+    
+    <!-- Installation scripts -->
+    <script>
+    <![CDATA[
+        function installationCheck() {
+            // We'll validate Node.js requirements in the postinstall script
+            // since the installer environment has limited PATH access
+            // and may not detect Node.js installed via NVM, Homebrew, etc.
+            return true;
+        }
+        
+        function volumeCheck() {
+            // Basic volume check - let the installer handle detailed validation
+            return true;
+        }
+    ]]>
+    </script>
+    
+</installer-gui-script>

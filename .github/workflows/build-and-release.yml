@@ -1,0 +1,676 @@
+name: Build and Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch: # Allow manual triggers
+    inputs:
+      create_release:
+        description: 'Create GitHub release'
+        required: false
+        default: true
+        type: boolean
+
+# Required permissions for creating releases and uploading assets
+permissions:
+  contents: write  # Required to create releases and upload assets
+  packages: read   # Required to read packages if needed
+
+env:
+  XCODE_VERSION: '15.0'
+
+jobs:
+  build-mac-app:
+    runs-on: macos-13
+    
+    outputs:
+      app-built: ${{ steps.build-status.outputs.success }}
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Setup Xcode
+      uses: maxim-lobanov/setup-xcode@v1
+      with:
+        xcode-version: ${{ env.XCODE_VERSION }}
+        
+    - name: Import Code Signing Certificate
+      env:
+        CERTIFICATE_BASE64: ${{ secrets.MW_APPLE_APPLICATION_P12 }}
+        CERTIFICATE_PASSWORD: ${{ secrets.MW_APPLE_APPLICATION_PASSWORD }}
+        KEYCHAIN_PASSWORD: ${{ secrets.MW_CI_KEYCHAIN_PASSWORD }}
+      run: |
+        # Create temporary keychain
+        security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+        security default-keychain -s build.keychain
+        security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+        security set-keychain-settings -t 3600 -u build.keychain
+        
+        # Import certificate
+        echo "$CERTIFICATE_BASE64" | base64 --decode > certificate.p12
+        security import certificate.p12 -k build.keychain -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+        security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
+        
+        # Verify certificate
+        security find-identity -v build.keychain
+        
+        # Clean up
+        rm certificate.p12
+        
+    - name: Configure OAuth Credentials
+      env:
+        NOTION_CLIENT_ID: ${{ secrets.MW_NOTION_CLIENT_ID }}
+        NOTION_CLIENT_SECRET: ${{ secrets.MW_NOTION_CLIENT_SECRET }}
+      run: |
+        echo "NOTION_CLIENT_ID=$NOTION_CLIENT_ID" >> $GITHUB_ENV
+        echo "NOTION_CLIENT_SECRET=$NOTION_CLIENT_SECRET" >> $GITHUB_ENV
+        
+    - name: Build Mac App
+      env:
+        MW_APPLE_TEAM_ID: ${{ secrets.MW_APPLE_TEAM_ID }}
+        MW_APPLE_APPLICATION_IDENTITY: ${{ secrets.MW_APPLE_APPLICATION_IDENTITY }}
+        MW_APPLE_ID: ${{ secrets.MW_APPLE_ID }}
+        MW_APPLE_ID_PASSWORD: ${{ secrets.MW_APPLE_ID_PASSWORD }}
+        CREATE_DMG: "true"
+      run: |
+        ./scripts/build-mac-app.sh
+        
+    - name: Set build status
+      id: build-status
+      run: echo "success=true" >> $GITHUB_OUTPUT
+        
+    - name: Upload Mac App Artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: mac-app-${{ github.run_number }}
+        path: |
+          build/app-export/NotionConfigurator.app
+          build/NotionConfigurator.dmg
+        retention-days: 30
+        
+    - name: Cleanup Mac App Build
+      if: always()
+      run: |
+        security delete-keychain build.keychain || true
+
+  build-pkg-mdm:
+    runs-on: macos-latest
+    needs: build-mac-app  # This ensures PKG build waits for Mac app to succeed
+    if: ${{ needs.build-mac-app.outputs.app-built == 'true' }}
+    timeout-minutes: 15  # Prevent expensive hanging - job will be killed after 15 minutes
+    
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      pkg-path: ${{ steps.build.outputs.pkg-path }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Need full history for proper versioning
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: |
+          npm ci
+          # Install jq for JSON processing and coreutils for gtimeout
+          brew install jq coreutils
+      
+      - name: Download Mac App Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-app-${{ github.run_number }}
+          path: build/
+      
+      - name: Get version
+        id: version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Version: $VERSION"
+      
+      - name: Build TypeScript
+        run: |
+          npm run build
+      
+      - name: Import Code Signing Certificates
+        env:
+          MW_APPLE_APPLICATION_P12: ${{ secrets.MW_APPLE_APPLICATION_P12 }}
+          MW_APPLE_APPLICATION_PASSWORD: ${{ secrets.MW_APPLE_APPLICATION_PASSWORD }}
+          MW_APPLE_INSTALLER_P12: ${{ secrets.MW_APPLE_INSTALLER_P12 }}
+          MW_APPLE_INSTALLER_PASSWORD: ${{ secrets.MW_APPLE_INSTALLER_PASSWORD }}
+          MW_CI_KEYCHAIN_PASSWORD: ${{ secrets.MW_CI_KEYCHAIN_PASSWORD }}
+        run: |
+          # Create a temporary keychain for CI (based on Stack Overflow solution)
+          KEYCHAIN_NAME="ci-build.keychain"
+          KEYCHAIN_PASSWORD="$MW_CI_KEYCHAIN_PASSWORD"
+          
+          echo "🔧 Setting up keychain for non-interactive productsign..."
+          
+          # Restore default keychain list first
+          security list-keychains -d user -s login.keychain
+          
+          # Create temp keychain
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          
+          # Append temp keychain to the user domain (critical for productsign)
+          security list-keychains -d user -s "$KEYCHAIN_NAME" $(security list-keychains -d user | sed s/\"//g)
+          
+          # Remove relock timeout (critical - prevents password prompts)
+          security set-keychain-settings "$KEYCHAIN_NAME"
+          
+          # Unlock keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          
+          # Import application certificate with -A and -T flags
+          echo "$MW_APPLE_APPLICATION_P12" | base64 --decode > app_cert.p12
+          security import app_cert.p12 -k "$KEYCHAIN_NAME" -P "$MW_APPLE_APPLICATION_PASSWORD" -A -T /usr/bin/codesign
+          
+          # Import installer certificate with -A and BOTH productbuild AND productsign
+          echo "$MW_APPLE_INSTALLER_P12" | base64 --decode > installer_cert.p12
+          security import installer_cert.p12 -k "$KEYCHAIN_NAME" -P "$MW_APPLE_INSTALLER_PASSWORD" -A -T /usr/bin/productbuild -T /usr/bin/productsign
+          
+          # Enable codesigning/productsign from non-interactive shell (CRITICAL!)
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          
+          # Verify keychain setup
+          echo "🔍 Keychain verification:"
+          echo "  📋 Keychain list:"
+          security list-keychains -d user
+          echo "  🔑 Available signing identities:"
+          security find-identity -v "$KEYCHAIN_NAME"
+          
+          # Clean up certificate files
+          rm app_cert.p12 installer_cert.p12
+      
+      - name: Build PKG Installer
+        id: build
+        env:
+          MW_APPLE_APPLICATION_IDENTITY: ${{ secrets.MW_APPLE_APPLICATION_IDENTITY }}
+          MW_APPLE_INSTALLER_IDENTITY: ${{ secrets.MW_APPLE_INSTALLER_IDENTITY }}
+          MW_APPLE_ID: ${{ secrets.MW_APPLE_ID }}
+          MW_APPLE_ID_PASSWORD: ${{ secrets.MW_APPLE_ID_PASSWORD }}
+          MW_APPLE_TEAM_ID: ${{ secrets.MW_APPLE_TEAM_ID }}
+        run: |
+          # Build unsigned PKG using existing script
+          chmod +x scripts/build-pkg-local.sh
+          ./scripts/build-pkg-local.sh
+          
+          # Find the built PKG
+          PKG_FILE=$(find dist -name "*.pkg" | head -1)
+          echo "Built unsigned PKG: $PKG_FILE"
+          
+          # Set output for PKG path
+          echo "pkg-path=$PKG_FILE" >> $GITHUB_OUTPUT
+
+      - name: Sign and Notarize PKG
+        env:
+          MW_APPLE_APPLICATION_IDENTITY: ${{ secrets.MW_APPLE_APPLICATION_IDENTITY }}
+          MW_APPLE_INSTALLER_IDENTITY: ${{ secrets.MW_APPLE_INSTALLER_IDENTITY }}
+          MW_APPLE_ID: ${{ secrets.MW_APPLE_ID }}
+          MW_APPLE_ID_PASSWORD: ${{ secrets.MW_APPLE_ID_PASSWORD }}
+          MW_APPLE_TEAM_ID: ${{ secrets.MW_APPLE_TEAM_ID }}
+        run: |
+          PKG_FILE=$(find dist -name "*.pkg" | head -1)
+          echo "🔍 Found PKG: $PKG_FILE"
+          echo "📊 PKG size: $(ls -lh "$PKG_FILE" | awk '{print $5}')"
+          
+          # First: Sign application files (required for notarization)
+          echo "📝 Step 1: Signing JavaScript files with application certificate..."
+          echo "🔑 Using identity: $MW_APPLE_APPLICATION_IDENTITY"
+          
+          # Sign all JavaScript files (required for notarization per PKG guide)
+          SIGNED_FILES=0
+          while IFS= read -r -d '' file; do
+            echo "  🖋️  Signing: $file"
+            if codesign --sign "$MW_APPLE_APPLICATION_IDENTITY" --timestamp --options runtime "$file"; then
+              ((SIGNED_FILES++))
+            else
+              echo "❌ Failed to sign: $file"
+              exit 1
+            fi
+          done < <(find "$(dirname "$PKG_FILE")" -name "*.js" -print0)
+          
+          echo "✅ Successfully signed $SIGNED_FILES JavaScript files"
+          
+          # Second: Sign the PKG with installer certificate
+          echo "📝 Step 2: Signing PKG with installer certificate..."
+          SIGNED_PKG_FILE="${PKG_FILE%.pkg}-signed.pkg"
+          echo "🔑 Using identity: $MW_APPLE_INSTALLER_IDENTITY"
+          
+
+          # Now sign with productsign (should work instantly with proper keychain setup)
+          echo "🚀 Signing PKG with productsign..."
+          echo "⏰ Command: productsign --sign \"$MW_APPLE_INSTALLER_IDENTITY\" \"$PKG_FILE\" \"$SIGNED_PKG_FILE\""
+          
+          # With proper keychain setup, this should complete in seconds
+          if productsign --sign "$MW_APPLE_INSTALLER_IDENTITY" "$PKG_FILE" "$SIGNED_PKG_FILE"; then
+            echo "✅ productsign completed successfully"
+            mv "$SIGNED_PKG_FILE" "$PKG_FILE"
+            echo "✅ PKG installer signature added successfully"
+          else
+            echo "❌ productsign failed - checking diagnostics..."
+            echo "🔍 Keychain status:"
+            security list-keychains -d user
+            echo "🔍 Available identities:"
+            security find-identity -v
+            exit 1
+          fi
+          
+          # Verify productsign signature
+          echo "🔍 Verifying installer signature..."
+          if pkgutil --check-signature "$PKG_FILE"; then
+            echo "✅ Installer signature verification passed"
+          else
+            echo "❌ Installer signature verification failed"
+            exit 1
+          fi
+          
+
+          
+          # Third: Notarize the PKG
+          echo "📝 Step 3: Notarizing PKG for Gatekeeper..."
+          if [[ -n "$MW_APPLE_ID" && -n "$MW_APPLE_ID_PASSWORD" && -n "$MW_APPLE_TEAM_ID" ]]; then
+            echo "🔐 Submitting PKG for notarization..."
+            echo "📊 PKG size: $(ls -lh "$PKG_FILE" | awk '{print $5}')"
+            echo "🔑 Using Apple ID: $MW_APPLE_ID"
+            echo "🏢 Using Team ID: $MW_APPLE_TEAM_ID"
+            
+            # Submit for notarization with timeout (using gtimeout from coreutils)
+            echo "🚀 Submitting to Apple notary service..."
+            NOTARY_OUTPUT=$(gtimeout 300 xcrun notarytool submit "$PKG_FILE" \
+              --apple-id "$MW_APPLE_ID" \
+              --password "$MW_APPLE_ID_PASSWORD" \
+              --team-id "$MW_APPLE_TEAM_ID" \
+              --wait 2>&1)
+            
+            NOTARY_EXIT_CODE=$?
+            echo "$NOTARY_OUTPUT"
+            
+            if [ $NOTARY_EXIT_CODE -eq 124 ]; then
+              echo "⏰ Notarization timed out after 5 minutes"
+              echo "🔍 Checking notarization history for recent submissions..."
+              xcrun notarytool history --apple-id "$MW_APPLE_ID" --password "$MW_APPLE_ID_PASSWORD" --team-id "$MW_APPLE_TEAM_ID" | head -10
+              echo "⚠️ Continuing without notarization - PKG is signed but not notarized"
+            elif [ $NOTARY_EXIT_CODE -eq 0 ]; then
+              # Parse the actual notarization status from output
+              NOTARY_STATUS=$(echo "$NOTARY_OUTPUT" | grep -E "^\s*status:" | awk '{print $2}' | tr -d ' ')
+              
+              if [ "$NOTARY_STATUS" = "Accepted" ]; then
+                echo "✅ PKG notarization completed successfully (status: Accepted)"
+                
+                # Wait for Apple's CDN to propagate notarization ticket before stapling
+                echo "⏳ Waiting 30 seconds for notarization ticket to propagate..."
+                sleep 30
+                
+                # Staple the notarization with retry logic
+                echo "📎 Stapling notarization ticket..."
+                STAPLE_ATTEMPTS=0
+                MAX_STAPLE_ATTEMPTS=3
+                
+                while [ $STAPLE_ATTEMPTS -lt $MAX_STAPLE_ATTEMPTS ]; do
+                  if xcrun stapler staple "$PKG_FILE"; then
+                    echo "✅ PKG notarization stapled successfully"
+                    break
+                  else
+                    ((STAPLE_ATTEMPTS++))
+                    if [ $STAPLE_ATTEMPTS -lt $MAX_STAPLE_ATTEMPTS ]; then
+                      echo "⚠️ Stapling attempt $STAPLE_ATTEMPTS failed, waiting 15 seconds before retry..."
+                      sleep 15
+                    else
+                      echo "⚠️ Stapling failed after $MAX_STAPLE_ATTEMPTS attempts, but notarization succeeded"
+                      echo "📝 PKG is notarized but ticket is not stapled - may require manual stapling"
+                    fi
+                  fi
+                done
+              else
+                echo "❌ PKG notarization failed with status: $NOTARY_STATUS"
+                echo "🔍 Getting detailed notarization log..."
+                
+                # Extract submission ID from output for detailed logs
+                SUBMISSION_ID=$(echo "$NOTARY_OUTPUT" | grep -E "^\s*id:" | awk '{print $2}' | tr -d ' ')
+                if [ ! -z "$SUBMISSION_ID" ]; then
+                  echo "📋 Submission ID: $SUBMISSION_ID"
+                  echo "📝 Notarization log:"
+                  xcrun notarytool log "$SUBMISSION_ID" --apple-id "$MW_APPLE_ID" --password "$MW_APPLE_ID_PASSWORD" --team-id "$MW_APPLE_TEAM_ID" 2>/dev/null || echo "Could not retrieve detailed log"
+                fi
+                
+                echo "🔍 Recent notarization history:"
+                xcrun notarytool history --apple-id "$MW_APPLE_ID" --password "$MW_APPLE_ID_PASSWORD" --team-id "$MW_APPLE_TEAM_ID" | head -5
+                exit 1
+              fi
+            else
+              echo "❌ PKG notarization failed with exit code: $NOTARY_EXIT_CODE"
+              echo "🔍 Checking notarization history for errors..."
+              xcrun notarytool history --apple-id "$MW_APPLE_ID" --password "$MW_APPLE_ID_PASSWORD" --team-id "$MW_APPLE_TEAM_ID" | head -10
+              exit 1
+            fi
+          else
+            echo "⚠️ Notarization credentials not configured - PKG will remain unnotarized"
+            echo "Note: Unnotarized PKGs will show security warnings on macOS"
+          fi
+          
+          echo "🎉 PKG signing and notarization completed: $PKG_FILE"
+      
+      - name: Upload PKG Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-installer-${{ github.run_number }}
+          path: |
+            dist/*.pkg
+            dist/*.zip
+          retention-days: 90
+      
+      - name: Create Release (on tag or manual trigger)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.create_release == 'true')
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            ${{ steps.build.outputs.pkg-path }}
+            dist/*-standalone.pkg
+            build/NotionConfigurator.dmg
+          draft: false
+          prerelease: false
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', steps.version.outputs.version) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Release v{0}', steps.version.outputs.version) }}
+          body: |
+            ## Notion MCP Server v${{ steps.version.outputs.version }}
+            
+            ### 🆕 New in v${{ steps.version.outputs.version }}
+            - **🔒 Read-Only Mode (Default)**: Server now runs in read-only mode by default for enhanced security
+            - **⚡ Write Operations Control**: Set `NOTION_ALLOW_WRITE=true` to enable write operations when needed
+            - **🛡️ Enhanced Security**: Prevents accidental data modification while maintaining full read access
+            - **📦 Dual PKG Strategy**: MDM version (lightweight) + Standalone version (includes Node.js)
+            
+            ### Features
+            - Native Mac App for OAuth configuration
+            - System-wide installation supporting multiple users
+            - PKG installer for MDM deployment
+            - Read-only mode for secure analytics and reporting
+            - Configurable write operations via environment variable
+            
+            ### Installation Options
+            
+            **For MDM Users (Recommended):**
+            1. Download `notion-mcp-server-${{ steps.version.outputs.version }}.pkg`
+            2. Node.js will be provided via your MDM system
+            
+            **For Non-MDM Users:**
+            1. Download `notion-mcp-server-${{ steps.version.outputs.version }}-standalone.pkg` 
+            2. This version includes Node.js installer - no separate setup needed
+            
+            **Post-Installation (Both Versions):**
+            1. Run the Notion Configurator app from Applications folder
+            2. Configure OAuth credentials for Notion integration
+            3. (Optional) Set `NOTION_ALLOW_WRITE=true` to enable write operations
+            
+            ### Security Notice
+            By default, the server runs in **read-only mode** which allows:
+            - ✅ SOQL/SOSL queries, metadata retrieval, debug logs
+            - ❌ Create/update/delete records, execute Apex, deploy metadata
+            
+            To enable write operations, set: `NOTION_ALLOW_WRITE=true`
+            
+            ### Files
+            - `notion-mcp-server-${{ steps.version.outputs.version }}.pkg` - MDM installer (lightweight)
+            - `notion-mcp-server-${{ steps.version.outputs.version }}-standalone.pkg` - Standalone installer (includes Node.js)
+            - `NotionConfigurator.dmg` - Standalone Mac app (optional)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Cleanup PKG Build
+        if: always()
+        run: |
+          # Clean up keychain
+          security delete-keychain ci-build.keychain || true
+
+  build-pkg-standalone:
+    runs-on: macos-latest
+    needs: build-mac-app  # This ensures PKG build waits for Mac app to succeed
+    if: ${{ needs.build-mac-app.outputs.app-built == 'true' }}
+    timeout-minutes: 20  # Extra time for Node.js download and bundling
+    
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      pkg-path: ${{ steps.build.outputs.pkg-path }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Need full history for proper versioning
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: |
+          npm ci
+          # Install jq for JSON processing and coreutils for gtimeout
+          brew install jq coreutils
+      
+      - name: Download Mac App Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-app-${{ github.run_number }}
+          path: build/
+      
+      - name: Get version
+        id: version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Version: $VERSION"
+      
+      - name: Build TypeScript
+        run: |
+          npm run build
+      
+      - name: Download Node.js LTS Installer
+        run: |
+          echo "🔄 Downloading Node.js LTS installer..."
+          
+          # Get the latest LTS version info from Node.js API
+          NODE_LTS_VERSION=$(curl -s https://nodejs.org/dist/index.json | jq -r '[.[] | select(.lts != false)] | .[0].version')
+          echo "📦 Latest LTS version: $NODE_LTS_VERSION"
+          
+          # Download the macOS installer
+          NODE_PKG_URL="https://nodejs.org/dist/${NODE_LTS_VERSION}/node-${NODE_LTS_VERSION}.pkg"
+          echo "⬇️ Downloading from: $NODE_PKG_URL"
+          
+          # Create nodejs directory in our payload
+          mkdir -p build/nodejs-bundle
+          curl -L "$NODE_PKG_URL" -o "build/nodejs-bundle/nodejs-installer.pkg"
+          
+          # Verify download
+          if [ -f "build/nodejs-bundle/nodejs-installer.pkg" ]; then
+            echo "✅ Node.js installer downloaded successfully"
+            echo "📊 Size: $(ls -lh build/nodejs-bundle/nodejs-installer.pkg | awk '{print $5}')"
+          else
+            echo "❌ Failed to download Node.js installer"
+            exit 1
+          fi
+          
+          # Store version info for later use
+          echo "$NODE_LTS_VERSION" > build/nodejs-bundle/version.txt
+      
+      - name: Import Code Signing Certificates
+        env:
+          MW_APPLE_APPLICATION_P12: ${{ secrets.MW_APPLE_APPLICATION_P12 }}
+          MW_APPLE_APPLICATION_PASSWORD: ${{ secrets.MW_APPLE_APPLICATION_PASSWORD }}
+          MW_APPLE_INSTALLER_P12: ${{ secrets.MW_APPLE_INSTALLER_P12 }}
+          MW_APPLE_INSTALLER_PASSWORD: ${{ secrets.MW_APPLE_INSTALLER_PASSWORD }}
+          MW_CI_KEYCHAIN_PASSWORD: ${{ secrets.MW_CI_KEYCHAIN_PASSWORD }}
+        run: |
+          # Create a temporary keychain for CI (based on Stack Overflow solution)
+          KEYCHAIN_NAME="ci-build-standalone.keychain"
+          KEYCHAIN_PASSWORD="$MW_CI_KEYCHAIN_PASSWORD"
+          
+          echo "🔧 Setting up keychain for standalone PKG signing..."
+          
+          # Restore default keychain list first
+          security list-keychains -d user -s login.keychain
+          
+          # Create temp keychain
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          
+          # Append temp keychain to the user domain (critical for productsign)
+          security list-keychains -d user -s "$KEYCHAIN_NAME" $(security list-keychains -d user | sed s/\"//g)
+          
+          # Remove relock timeout (critical - prevents password prompts)
+          security set-keychain-settings "$KEYCHAIN_NAME"
+          
+          # Unlock keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          
+          # Import application certificate with -A and -T flags
+          echo "$MW_APPLE_APPLICATION_P12" | base64 --decode > app_cert.p12
+          security import app_cert.p12 -k "$KEYCHAIN_NAME" -P "$MW_APPLE_APPLICATION_PASSWORD" -A -T /usr/bin/codesign
+          
+          # Import installer certificate with -A and BOTH productbuild AND productsign
+          echo "$MW_APPLE_INSTALLER_P12" | base64 --decode > installer_cert.p12
+          security import installer_cert.p12 -k "$KEYCHAIN_NAME" -P "$MW_APPLE_INSTALLER_PASSWORD" -A -T /usr/bin/productbuild -T /usr/bin/productsign
+          
+          # Enable codesigning/productsign from non-interactive shell (CRITICAL!)
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          
+          # Verify keychain setup
+          echo "🔍 Keychain verification:"
+          echo "  📋 Keychain list:"
+          security list-keychains -d user
+          echo "  🔑 Available signing identities:"
+          security find-identity -v "$KEYCHAIN_NAME"
+          
+          # Clean up certificate files
+          rm app_cert.p12 installer_cert.p12
+      
+      - name: Build Standalone PKG Installer
+        id: build
+        env:
+          MW_APPLE_APPLICATION_IDENTITY: ${{ secrets.MW_APPLE_APPLICATION_IDENTITY }}
+          MW_APPLE_INSTALLER_IDENTITY: ${{ secrets.MW_APPLE_INSTALLER_IDENTITY }}
+          MW_APPLE_ID: ${{ secrets.MW_APPLE_ID }}
+          MW_APPLE_ID_PASSWORD: ${{ secrets.MW_APPLE_ID_PASSWORD }}
+          MW_APPLE_TEAM_ID: ${{ secrets.MW_APPLE_TEAM_ID }}
+        run: |
+          # Build standalone PKG using modified script
+          chmod +x scripts/build-pkg-local.sh
+          
+          # Set environment variable to indicate standalone build
+          export BUILD_STANDALONE=true
+          ./scripts/build-pkg-local.sh
+          
+          # Find the built PKG and rename it for standalone
+          PKG_FILE=$(find dist -name "*.pkg" | head -1)
+          echo "Built unsigned PKG: $PKG_FILE"
+          
+          # Rename to indicate standalone version
+          STANDALONE_PKG_FILE="${PKG_FILE%.pkg}-standalone.pkg"
+          mv "$PKG_FILE" "$STANDALONE_PKG_FILE"
+          echo "Renamed to standalone PKG: $STANDALONE_PKG_FILE"
+          
+          # Set output for PKG path
+          echo "pkg-path=$STANDALONE_PKG_FILE" >> $GITHUB_OUTPUT
+
+      - name: Sign and Notarize Standalone PKG
+        env:
+          MW_APPLE_APPLICATION_IDENTITY: ${{ secrets.MW_APPLE_APPLICATION_IDENTITY }}
+          MW_APPLE_INSTALLER_IDENTITY: ${{ secrets.MW_APPLE_INSTALLER_IDENTITY }}
+          MW_APPLE_ID: ${{ secrets.MW_APPLE_ID }}
+          MW_APPLE_ID_PASSWORD: ${{ secrets.MW_APPLE_ID_PASSWORD }}
+          MW_APPLE_TEAM_ID: ${{ secrets.MW_APPLE_TEAM_ID }}
+        run: |
+          PKG_FILE=$(find dist -name "*-standalone.pkg" | head -1)
+          echo "🔍 Found standalone PKG: $PKG_FILE"
+          echo "📊 PKG size: $(ls -lh "$PKG_FILE" | awk '{print $5}')"
+          
+          # First: Sign application files (required for notarization)
+          echo "📝 Step 1: Signing JavaScript files with application certificate..."
+          echo "🔑 Using identity: $MW_APPLE_APPLICATION_IDENTITY"
+          
+          # Sign all JavaScript files (required for notarization per PKG guide)
+          SIGNED_FILES=0
+          while IFS= read -r -d '' file; do
+            echo "  🖋️  Signing: $file"
+            if codesign --sign "$MW_APPLE_APPLICATION_IDENTITY" --timestamp --options runtime "$file"; then
+              ((SIGNED_FILES++))
+            else
+              echo "❌ Failed to sign: $file"
+              exit 1
+            fi
+          done < <(find "$(dirname "$PKG_FILE")" -name "*.js" -print0)
+          
+          echo "✅ Successfully signed $SIGNED_FILES JavaScript files"
+          
+          # Second: Sign the PKG with installer certificate
+          echo "📝 Step 2: Signing standalone PKG with installer certificate..."
+          SIGNED_PKG_FILE="${PKG_FILE%.pkg}-signed.pkg"
+          echo "🔑 Using identity: $MW_APPLE_INSTALLER_IDENTITY"
+          
+          # Now sign with productsign (should work instantly with proper keychain setup)
+          echo "🚀 Signing standalone PKG with productsign..."
+          
+          if ! timeout 120s productsign --sign "$MW_APPLE_INSTALLER_IDENTITY" "$PKG_FILE" "$SIGNED_PKG_FILE"; then
+            echo "❌ PKG signing failed or timed out"
+            echo "🔍 Debug info:"
+            echo "  Current keychains:"
+            security list-keychains -d user
+            echo "  Available identities:"
+            security find-identity -v -p codesigning
+            exit 1
+          fi
+          
+          echo "✅ PKG signing completed: $SIGNED_PKG_FILE"
+          
+          # Replace the unsigned PKG with the signed one
+          mv "$SIGNED_PKG_FILE" "$PKG_FILE"
+          echo "✅ Replaced with signed version"
+          
+          # Third: Notarize (if credentials are available)
+          if [ -n "$MW_APPLE_ID" ] && [ -n "$MW_APPLE_ID_PASSWORD" ] && [ -n "$MW_APPLE_TEAM_ID" ]; then
+            echo "📝 Step 3: Notarizing standalone PKG with Apple..."
+            
+            # Submit for notarization (using legacy altool for better compatibility)
+            echo "🚀 Submitting standalone PKG for notarization..."
+            if ! timeout 600s xcrun notarytool submit "$PKG_FILE" \
+                --apple-id "$MW_APPLE_ID" \
+                --password "$MW_APPLE_ID_PASSWORD" \
+                --team-id "$MW_APPLE_TEAM_ID" \
+                --wait; then
+              echo "❌ Notarization failed or timed out"
+              echo "🔍 Notarization history:"
+              xcrun notarytool history --apple-id "$MW_APPLE_ID" --password "$MW_APPLE_ID_PASSWORD" --team-id "$MW_APPLE_TEAM_ID" | head -10
+              exit 1
+            fi
+          else
+            echo "⚠️ Notarization credentials not configured - standalone PKG will remain unnotarized"
+            echo "Note: Unnotarized PKGs will show security warnings on macOS"
+          fi
+          
+          echo "🎉 Standalone PKG signing and notarization completed: $PKG_FILE"
+      
+      - name: Upload Standalone PKG Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-installer-standalone-${{ github.run_number }}
+          path: |
+            dist/*-standalone.pkg
+            dist/*-standalone.zip
+          retention-days: 90
+      
+      - name: Cleanup Standalone PKG Build
+        if: always()
+        run: |
+          # Clean up keychain
+          security delete-keychain ci-build-standalone.keychain || true

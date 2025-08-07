@@ -1,0 +1,412 @@
+name: Push PKG to Kandji
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to deploy (e.g., v1.1.0). Leave empty to use latest release.'
+        required: false
+        type: string
+      app_name:
+        description: 'Custom app name for Kandji'
+        required: false
+        default: 'Notion Connector'
+        type: string
+      enforcement:
+        description: 'Enforcement policy'
+        required: false
+        default: 'install_and_enforce'
+        type: choice
+        options:
+          - 'install_and_enforce'
+          - 'install_once'
+          - 'self_service'
+      category:
+        description: 'Self-service category'
+        required: false
+        default: 'Claude Connectors'
+        type: string
+
+# Required permissions for downloading release assets
+permissions:
+  contents: read
+
+env:
+  # Set Python environment to avoid interactive prompts
+  PYTHONUNBUFFERED: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  push-to-kandji:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Validate Release Tag Requirement
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          echo "🔍 Validating this is for a release/tag build..."
+          
+          # If manual dispatch, skip validation (user knows what they're doing)
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "📋 Manual dispatch - skipping release tag validation"
+            exit 0
+          fi
+          
+          # Check if there are any releases available
+          LATEST_RELEASE=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/latest")
+          RELEASE_TAG=$(echo "$LATEST_RELEASE" | jq -r '.tag_name')
+          
+          if [[ "$RELEASE_TAG" == "null" || -z "$RELEASE_TAG" ]]; then
+            echo "❌ No releases found - Kandji deployment requires a tagged release"
+            echo "   Create a release first using 'gh release create' or GitHub UI"
+            exit 1
+          fi
+          
+          echo "✅ Found latest release: $RELEASE_TAG"
+          echo "   Proceeding with Kandji deployment..."
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install kpkg
+        run: |
+          echo "📦 Downloading and installing Kandji Packages (kpkg) tool..."
+          
+          # Download the PKG installer from GitHub releases
+          echo "🔽 Downloading kpkg PKG installer..."
+          curl -L -o kpkg.pkg "https://github.com/kandji-inc/kpkg/releases/download/1.1.0/kpkg-1.1.0.pkg"
+          
+          # Verify download
+          if [[ ! -f "kpkg.pkg" ]]; then
+            echo "❌ Failed to download kpkg PKG"
+            exit 1
+          fi
+          
+          # Install the PKG
+          echo "🔧 Installing kpkg PKG..."
+          sudo installer -pkg kpkg.pkg -target /
+          
+          # Verify installation
+          if command -v kpkg >/dev/null 2>&1; then
+            echo "✅ kpkg installed successfully"
+            kpkg --help || true
+          else
+            echo "❌ kpkg installation failed"
+            exit 1
+          fi
+          
+          # Clean up
+          rm -f kpkg.pkg
+
+      - name: Configure kpkg
+        env:
+          MW_KANDJI_API_TOKEN: ${{ secrets.MW_KANDJI_API_TOKEN }}
+          MW_KANDJI_API_URL: ${{ vars.MW_KANDJI_API_URL }}
+          KANDJI_TOKEN: ${{ secrets.MW_KANDJI_API_TOKEN }}
+          KANDJI_API_URL: ${{ vars.MW_KANDJI_API_URL }}
+        run: |
+          echo "🔧 Configuring kpkg with Kandji credentials..."
+          
+          # Verify required secrets are present
+          if [[ -z "$MW_KANDJI_API_TOKEN" ]]; then
+            echo "❌ MW_KANDJI_API_TOKEN secret is not set"
+            exit 1
+          fi
+          
+          if [[ -z "$MW_KANDJI_API_URL" ]]; then
+            echo "❌ MW_KANDJI_API_URL secret is not set"
+            exit 1
+          fi
+          
+          # Configure kpkg using the setup command with environment variables
+          echo "🔧 Configuring kpkg with Kandji API credentials..."
+          
+          # Set up kpkg configuration using environment variables
+          # The kpkg-setup command reads from environment variables when available
+          export KANDJI_API_URL="$MW_KANDJI_API_URL"
+          export KANDJI_API_TOKEN="$MW_KANDJI_API_TOKEN"
+          export ENV_KEYSTORE="true"
+          
+          # Use the exact working config from local machine (base64 encoded)
+          mkdir -p ~/.kpkg
+          echo "ewogICJrYW5kamkiOiB7CiAgICAiYXBpX3VybCI6ICJtaXJyb3J3ZWIuYXBpLmV1LmthbmRqaS5pbyIsCiAgICAidG9rZW5fbmFtZSI6ICJLQU5ESklfVE9LRU4iCiAgfSwKICAibGlfZW5mb3JjZW1lbnQiOiB7CiAgICAiZGVsYXlzIjogewogICAgICAicHJvZCI6IDUsCiAgICAgICJ0ZXN0IjogMAogICAgfSwKICAgICJ0eXBlIjogImluc3RhbGxfb25jZSIKICB9LAogICJzbGFjayI6IHsKICAgICJlbmFibGVkIjogZmFsc2UsCiAgICAid2ViaG9va19uYW1lIjogIlNMQUNLX1RPS0VOIgogIH0sCiAgInRva2VuX2tleXN0b3JlIjogewogICAgImVudmlyb25tZW50IjogdHJ1ZSwKICAgICJrZXljaGFpbiI6IGZhbHNlCiAgfSwKICAidXNlX3BhY2thZ2VfbWFwIjogZmFsc2UsCiAgInp6X2RlZmF1bHRzIjogewogICAgImF1dG9fY3JlYXRlX2FwcCI6IHRydWUsCiAgICAiZHJ5X3J1biI6IGZhbHNlLAogICAgImR5bmFtaWNfbG9va3VwX2ZhbGxiYWNrIjogZmFsc2UsCiAgICAibmV3X2FwcF9uYW1pbmciOiAiQVBQTkFNRSAoa3BrZykiLAogICAgInNlbGZfc2VydmljZV9jYXRlZ29yeSI6ICJBcHBzIiwKICAgICJ0ZXN0X3NlbGZfc2VydmljZV9jYXRlZ29yeSI6ICJVdGlsaXRpZXMiCiAgfQp9" | base64 -d > ~/.kpkg/config.json
+          echo "📁 Deployed exact working config from local machine"
+          
+          # Verify the exact working config was deployed successfully
+          if [[ -f ~/.kpkg/config.json ]]; then
+            echo "✅ Exact working kpkg config deployed successfully"
+            echo "🔧 This is the EXACT config that works on the local machine"
+            
+            # Test basic kpkg functionality
+            if kpkg --version >/dev/null 2>&1; then
+              echo "✅ kpkg basic functionality confirmed"
+            else
+              echo "❌ kpkg installation issue detected"
+              exit 1
+            fi
+          else
+            echo "❌ Failed to deploy working config"
+            exit 1
+          fi
+          
+          echo "✅ kpkg configured with API credentials"
+
+      - name: Determine Release Information
+        id: release_info
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          echo "🔍 Determining release information..."
+          
+          if [[ -n "$INPUT_RELEASE_TAG" ]]; then
+            # Manual trigger with specific release tag
+            RELEASE_TAG="$INPUT_RELEASE_TAG"
+            echo "📋 Using manually specified release tag: $RELEASE_TAG"
+          elif [[ "${{ github.event_name }}" == "release" ]]; then
+            # Triggered by release event
+            RELEASE_TAG="${{ github.event.release.tag_name }}"
+            echo "📋 Using release event tag: $RELEASE_TAG"
+          else
+            # Get latest release
+            echo "📋 Fetching latest release information..."
+            LATEST_RELEASE=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
+              "https://api.github.com/repos/${{ github.repository }}/releases/latest")
+            RELEASE_TAG=$(echo "$LATEST_RELEASE" | jq -r '.tag_name')
+            echo "📋 Using latest release tag: $RELEASE_TAG"
+          fi
+          
+          if [[ "$RELEASE_TAG" == "null" || -z "$RELEASE_TAG" ]]; then
+            echo "❌ Could not determine release tag"
+            exit 1
+          fi
+          
+          # Get release information
+          echo "📋 Fetching release information for $RELEASE_TAG..."
+          RELEASE_INFO=$(curl -s -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/$RELEASE_TAG")
+          
+          # Find PKG asset (get first .pkg file)
+          PKG_API_URL=$(echo "$RELEASE_INFO" | jq -r '.assets[] | select(.name | endswith(".pkg")) | .url' | head -1)
+          PKG_FILENAME=$(echo "$RELEASE_INFO" | jq -r '.assets[] | select(.name | endswith(".pkg")) | .name' | head -1)
+          
+          if [[ "$PKG_API_URL" == "null" || -z "$PKG_API_URL" ]]; then
+            echo "❌ No PKG file found in release $RELEASE_TAG"
+            echo "💡 Looking for any .pkg file in the release"
+            echo "Available assets:"
+            echo "$RELEASE_INFO" | jq -r '.assets[].name'
+            exit 1
+          fi
+          
+          echo "✅ Found MDM PKG: $PKG_FILENAME"
+          echo "🔗 API URL: $PKG_API_URL"
+          
+          # Set outputs
+          echo "release_tag=$RELEASE_TAG" >> $GITHUB_OUTPUT
+          echo "pkg_api_url=$PKG_API_URL" >> $GITHUB_OUTPUT
+          echo "pkg_filename=$PKG_FILENAME" >> $GITHUB_OUTPUT
+
+      - name: Download PKG from Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "📥 Downloading PKG from GitHub release..."
+          echo "📁 File: ${{ steps.release_info.outputs.pkg_filename }}"
+          echo "🔗 API URL: ${{ steps.release_info.outputs.pkg_api_url }}"
+          
+          # Download the PKG file using GitHub API (required for private repos)
+          curl -L -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/octet-stream" \
+            -o "${{ steps.release_info.outputs.pkg_filename }}" \
+            "${{ steps.release_info.outputs.pkg_api_url }}"
+          
+          # Verify download exists
+          if [[ ! -f "${{ steps.release_info.outputs.pkg_filename }}" ]]; then
+            echo "❌ Failed to download PKG file - file not created"
+            exit 1
+          fi
+          
+          # Check file size
+          PKG_SIZE_BYTES=$(stat -f%z "${{ steps.release_info.outputs.pkg_filename }}" 2>/dev/null || stat -c%s "${{ steps.release_info.outputs.pkg_filename }}")
+          PKG_SIZE_HUMAN=$(ls -lh "${{ steps.release_info.outputs.pkg_filename }}" | awk '{print $5}')
+          
+          echo "📊 Downloaded file size: $PKG_SIZE_HUMAN ($PKG_SIZE_BYTES bytes)"
+          
+          # Validate minimum file size (PKG files should be at least 1KB)
+          if [[ $PKG_SIZE_BYTES -lt 1024 ]]; then
+            echo "❌ Downloaded file is too small ($PKG_SIZE_BYTES bytes) - likely an error page"
+            echo "🔍 File content preview:"
+            head -c 200 "${{ steps.release_info.outputs.pkg_filename }}" || true
+            exit 1
+          fi
+          
+          # Validate file type
+          FILE_TYPE=$(file "${{ steps.release_info.outputs.pkg_filename }}")
+          echo "🔍 File type: $FILE_TYPE"
+          
+          if [[ ! "$FILE_TYPE" == *"xar archive"* ]]; then
+            echo "❌ Downloaded file is not a valid PKG (xar archive)"
+            echo "🔍 File content preview:"
+            head -c 200 "${{ steps.release_info.outputs.pkg_filename }}" || true
+            exit 1
+          fi
+          
+          echo "✅ PKG downloaded and validated successfully (size: $PKG_SIZE_HUMAN)"
+          
+          # Verify PKG integrity
+          if pkgutil --check-signature "${{ steps.release_info.outputs.pkg_filename }}" >/dev/null 2>&1; then
+            echo "✅ PKG signature verification passed"
+          else
+            echo "⚠️ PKG signature verification failed or unsigned"
+            echo "Note: Proceeding anyway as this may be expected for some builds"
+          fi
+
+      - name: Prepare Kandji Upload
+        id: upload_params
+        run: |
+          echo "⚙️ Preparing Kandji upload parameters..."
+          
+          # Set app name (from input or default)
+          APP_NAME="${{ github.event.inputs.app_name }}"
+          if [[ -z "$APP_NAME" ]]; then
+            APP_NAME="Notion MCP Server"
+          fi
+          echo "📱 App Name: $APP_NAME"
+          
+          # Set enforcement policy (from input or default)
+          ENFORCEMENT="${{ github.event.inputs.enforcement }}"
+          if [[ -z "$ENFORCEMENT" ]]; then
+            ENFORCEMENT="install_and_enforce"
+          fi
+          echo "🛡️ Enforcement: $ENFORCEMENT"
+          
+          # Set category (from input or default)
+          CATEGORY="${{ github.event.inputs.category }}"
+          if [[ -z "$CATEGORY" ]]; then
+            CATEGORY="Productivity"
+          fi
+          echo "📂 Category: $CATEGORY"
+          
+          # Set outputs
+          echo "app_name=$APP_NAME" >> $GITHUB_OUTPUT
+          echo "enforcement=$ENFORCEMENT" >> $GITHUB_OUTPUT
+          echo "category=$CATEGORY" >> $GITHUB_OUTPUT
+
+      - name: Upload PKG to Kandji
+        env:
+          MW_KANDJI_API_TOKEN: ${{ secrets.MW_KANDJI_API_TOKEN }}
+          MW_KANDJI_API_URL: ${{ vars.MW_KANDJI_API_URL }}
+          KANDJI_TOKEN: ${{ secrets.MW_KANDJI_API_TOKEN }}
+          KANDJI_API_URL: ${{ vars.MW_KANDJI_API_URL }}
+          ENV_KEYSTORE: true
+        run: |
+          echo "🚀 Uploading PKG to Kandji..."
+          echo "📱 App: ${{ steps.upload_params.outputs.app_name }}"
+          echo "📁 PKG: ${{ steps.release_info.outputs.pkg_filename }}"
+          echo "🛡️ Enforcement: ${{ steps.upload_params.outputs.enforcement }}"
+          echo "📂 Category: ${{ steps.upload_params.outputs.category }}"
+          
+          # Clear any quarantine attributes that might interfere
+          echo "🧹 Clearing quarantine attributes..."
+          xattr -dr com.apple.quarantine "${{ steps.release_info.outputs.pkg_filename }}" 2>/dev/null || true
+          
+          # Upload using kpkg with correct syntax (based on repository documentation)
+          echo "🔍 Checking for existing app with dry run..."
+          if kpkg -d -p "${{ steps.release_info.outputs.pkg_filename }}" \
+               -n "${{ steps.upload_params.outputs.app_name }}" \
+               -s "${{ steps.upload_params.outputs.category }}" \
+               -y; then
+            echo "✅ Dry run successful, proceeding with upload..."
+          else
+            echo "⚠️ Dry run indicated issues, but proceeding anyway..."
+          fi
+          
+          # Perform actual upload (without dry run flag)
+          echo "📤 Performing actual upload to Kandji..."
+          if kpkg -d -p "${{ steps.release_info.outputs.pkg_filename }}" \
+               -n "${{ steps.upload_params.outputs.app_name }}" \
+               -s "${{ steps.upload_params.outputs.category }}"; then
+            echo "✅ PKG uploaded to Kandji successfully!"
+            echo "upload_success=true" >> $GITHUB_ENV
+          else
+            echo "❌ Failed to upload PKG to Kandji"
+            exit 1
+          fi
+
+      # Slack notifications temporarily disabled per user request
+      # - name: Notify Slack
+      #   id: notify-slack
+      #   if: success() && env.upload_success == 'true'
+      #   uses: slackapi/slack-github-action@v2.1.1
+      #   continue-on-error: true
+      #   with:
+      #     method: chat.postMessage
+      #     token: ${{ secrets.MW_SLACK_BOT_TOKEN }}
+      #     payload: |
+      #       channel: "C12345678"  # Replace with your actual Slack channel ID
+      #       text: "✅ Kandji Deployment Successful"
+      #       blocks:
+      #         - type: "header"
+      #           text:
+      #             type: "plain_text"
+      #             text: "🚀 Kandji Deployment Successful"
+      #         - type: "section"
+      #           fields:
+      #             - type: "mrkdwn"
+      #               text: "*App Name:*\n${{ steps.upload_params.outputs.app_name }}"
+      #             - type: "mrkdwn"
+      #               text: "*Version:*\n${{ steps.release_info.outputs.release_tag }}"
+      #             - type: "mrkdwn"
+      #               text: "*Enforcement:*\n${{ steps.upload_params.outputs.enforcement }}"
+      #             - type: "mrkdwn"
+      #               text: "*Category:*\n${{ steps.upload_params.outputs.category }}"
+      #         - type: "section"
+      #           text:
+      #             type: "mrkdwn"
+      #             text: "📦 PKG file `${{ steps.release_info.outputs.pkg_filename }}` has been successfully uploaded to Kandji."
+      #         - type: "context"
+      #           elements:
+      #             - type: "mrkdwn"
+      #               text: "🔗 <https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|View GitHub Action>"
+
+      # - name: Slack Notification Status
+      #   if: always() && env.upload_success == 'true'
+      #   run: |
+      #     if [[ "${{ steps.notify-slack.outcome }}" == "success" ]]; then
+      #       echo "✅ Slack notification sent successfully"
+      #     else
+      #       echo "ℹ️ Slack notification skipped - likely MW_SLACK_BOT_TOKEN secret not configured"
+      #     fi
+      #     echo "📋 Upload successful for: ${{ steps.upload_params.outputs.app_name }} ${{ steps.release_info.outputs.release_tag }}"
+
+      - name: Summary
+        if: success()
+        run: |
+          echo "🎉 Kandji deployment completed successfully!"
+          echo ""
+          echo "📋 Deployment Summary:"
+          echo "  • App Name: ${{ steps.upload_params.outputs.app_name }}"
+          echo "  • Version: ${{ steps.release_info.outputs.release_tag }}"
+          echo "  • PKG File: ${{ steps.release_info.outputs.pkg_filename }}"
+          echo "  • Enforcement: ${{ steps.upload_params.outputs.enforcement }}"
+          echo "  • Category: ${{ steps.upload_params.outputs.category }}"
+          echo ""
+          echo "⚠️ Note: New Custom Apps must be manually assigned to Blueprints in Kandji"
+          echo "📚 Updates to existing apps will retain their current Blueprint assignments"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          echo "🧹 Cleaning up downloaded files..."
+          rm -f "${{ steps.release_info.outputs.pkg_filename }}" || true
+          echo "✅ Cleanup completed"

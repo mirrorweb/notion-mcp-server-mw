@@ -1,0 +1,31 @@
+# Local Environment Configuration Template for Notion MCP Server
+# Copy this file to .env.test.local and fill in your actual values
+
+# Notion OAuth Configuration
+MW_NOTION_CLIENT_ID=your_notion_client_id_here
+MW_NOTION_CLIENT_SECRET=your_notion_client_secret_here
+
+# Apple Code Signing (for macOS app builds)
+MW_APPLE_TEAM_ID=your_apple_team_id_here
+MW_APPLE_APPLICATION_IDENTITY="Developer ID Application: Your Name (TEAM_ID)"
+MW_APPLE_ID=your_apple_id_email@example.com
+MW_APPLE_ID_PASSWORD=your_app_specific_password
+
+# Build Options
+CREATE_DMG=false                    # Set to true to create DMG in addition to .app
+SKIP_CODE_SIGNING=true             # Set to true for local unsigned builds
+
+# Kandji MDM Integration (for enterprise deployment)
+MW_KANDJI_API_TOKEN=your_kandji_api_token_here
+
+# Required GitHub Secrets for Actions:
+# - MW_NOTION_CLIENT_ID
+# - MW_NOTION_CLIENT_SECRET  
+# - MW_APPLE_TEAM_ID
+# - MW_APPLE_APPLICATION_IDENTITY
+# - MW_APPLE_ID
+# - MW_APPLE_ID_PASSWORD
+# - MW_KANDJI_API_TOKEN
+
+# Note: The GitHub Actions workflow expects these as repository secrets
+# The local .env.test.local file is for local development/testing only

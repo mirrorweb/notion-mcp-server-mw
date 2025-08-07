@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "notion": {
+      "command": "node",
+      "args": ["~/.mcp/notion/build/index.js"],
+      "env": {
+        "NOTION_CLIENT_ID": "YOUR_NOTION_CLIENT_ID_HERE",
+        "NOTION_CLIENT_SECRET": "YOUR_NOTION_CLIENT_SECRET_HERE", 
+        "NOTION_REFRESH_TOKEN": "YOUR_NOTION_REFRESH_TOKEN_HERE",
+        "NOTION_INSTANCE_URL": "https://yourorg.my.notion.com",
+        "NOTION_API_VERSION": "59.0",
+        
+        "NOTION_ENTERPRISE_MODE": "true",
+        "NOTION_MAX_RESPONSE_SIZE": "75000",
+        "NOTION_MAX_RECORDS_PER_RESPONSE": "300",
+        "NOTION_BULK_QUERY_THRESHOLD": "5000",
+        "NOTION_BULK_DML_THRESHOLD": "500",
+        "NOTION_ENABLE_AUTO_AGGREGATION": "true"
+      }
+    }
+  }
+}

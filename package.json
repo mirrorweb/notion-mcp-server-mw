@@ -1,0 +1,48 @@
+{
+  "name": "@mirrorweb/notion-mcp-server-mw",
+  "version": "1.8.1",
+  "description": "Official Notion MCP Server packaged for enterprise deployment via PKG installer and macOS app configurator.",
+  "main": "official-notion-mcp/bin/cli.mjs",
+  "bin": {
+    "notion-mcp-server": "official-notion-mcp/bin/cli.mjs"
+  },
+  "scripts": {
+    "build": "cd official-notion-mcp && npm ci && npm run build",
+    "start": "cd official-notion-mcp && npm start",
+    "dev:oauth": "cd official-notion-mcp && npm run dev:oauth"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mirrorweb/notion-mcp-server-mw.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mirrorweb/notion-mcp-server-mw/issues"
+  },
+  "homepage": "https://github.com/mirrorweb/notion-mcp-server-mw#readme",
+  "keywords": [
+    "notion",
+    "mcp",
+    "ai",
+    "api",
+    "agents",
+    "claude",
+    "cursor",
+    "enterprise",
+    "packaging",
+    "oauth",
+    "installer"
+  ],
+  "author": "MirrorWeb <info@mirrorweb.com>",
+  "license": "MIT",
+  "files": [
+    "official-notion-mcp",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "@notionhq/notion-mcp-server": "^1.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.29"
+  }
+}
